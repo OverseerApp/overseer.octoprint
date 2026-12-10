@@ -4,15 +4,7 @@ namespace Overseer.OctoPrint.IntegrationTests;
 
 public class OctoPrintIntegrationTests
 {
-  private class SimpleHttpClientFactory : IHttpClientFactory
-  {
-    public HttpClient CreateClient(string name)
-    {
-      return new HttpClient();
-    }
-  }
-
-  private OctoPrintMachine CreateMachine()
+  private static OctoPrintMachine CreateMachine()
   {
     var url = Environment.GetEnvironmentVariable("OCTOPRINT_URL");
     var apiKey = Environment.GetEnvironmentVariable("OCTOPRINT_APIKEY");
@@ -38,29 +30,20 @@ public class OctoPrintIntegrationTests
 
   private static async Task<MachineStatus> GetStatusAsync(OctoPrintMachineProvider provider, OctoPrintMachine machine)
   {
-    var tcs = new TaskCompletionSource<MachineStatus>();
-
-    provider.StatusUpdated += (s, e) =>
-    {
-      // We got a status update, resolve the task
-      tcs.TrySetResult(e.Status);
-    };
+    var sink = new CollectingStatusSink();
 
     // Start polling with a short interval
-    provider.Start(1000, machine);
+    await provider.StartAsync(machine, 1000, sink);
 
-    // Wait for first update or timeout
-    var delayTask = Task.Delay(TimeSpan.FromSeconds(10));
-    var completedTask = await Task.WhenAny(tcs.Task, delayTask);
-
-    provider.Stop();
-
-    if (completedTask == delayTask)
+    try
     {
-      throw new TimeoutException("Timed out waiting for status update.");
+      // Wait for first update or timeout
+      return await sink.WaitForStatusAsync(TimeSpan.FromSeconds(10));
     }
-
-    return await tcs.Task;
+    finally
+    {
+      await provider.StopAsync();
+    }
   }
 
   [Fact]
@@ -68,7 +51,7 @@ public class OctoPrintIntegrationTests
   {
     // Setup: OctoPrint should be running and connected to printer, but not printing.
     var machine = CreateMachine();
-    using var provider = new OctoPrintMachineProvider(new SimpleHttpClientFactory());
+    await using var provider = new OctoPrintMachineProvider(() => new HttpClient());
 
     var status = await GetStatusAsync(provider, machine);
 
@@ -80,7 +63,7 @@ public class OctoPrintIntegrationTests
   {
     // Setup: OctoPrint should be printing a job.
     var machine = CreateMachine();
-    using var provider = new OctoPrintMachineProvider(new SimpleHttpClientFactory());
+    await using var provider = new OctoPrintMachineProvider(() => new HttpClient());
 
     var status = await GetStatusAsync(provider, machine);
 
@@ -95,7 +78,7 @@ public class OctoPrintIntegrationTests
     // For the purpose of this test, we assume "Offline" means the OctoPrint instance reports disconnect from Printer.
 
     var machine = CreateMachine();
-    using var provider = new OctoPrintMachineProvider(new SimpleHttpClientFactory());
+    await using var provider = new OctoPrintMachineProvider(() => new HttpClient());
 
     var status = await GetStatusAsync(provider, machine);
     Assert.Equal(MachineState.Offline, status.State);

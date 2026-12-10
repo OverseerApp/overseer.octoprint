@@ -12,7 +12,7 @@ namespace Overseer.OctoPrint;
 /// </summary>
 public abstract class OctoPrintApiClient : IDisposable
 {
-  readonly IHttpClientFactory _httpClientFactory;
+  readonly Func<HttpClient> _httpClientFactory;
 
   HttpClient? _manualHttpClient;
 
@@ -22,7 +22,7 @@ public abstract class OctoPrintApiClient : IDisposable
 
   protected OctoPrintMachine? Machine { get; set; }
 
-  protected OctoPrintApiClient(IHttpClientFactory httpClientFactory)
+  protected OctoPrintApiClient(Func<HttpClient> httpClientFactory)
   {
     _httpClientFactory = httpClientFactory;
   }
@@ -188,7 +188,7 @@ public abstract class OctoPrintApiClient : IDisposable
       _lastClientCertificateThumbprint = null;
     }
 
-    return _httpClientFactory.CreateClient();
+    return _httpClientFactory();
   }
 
   /// <summary>

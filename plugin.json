@@ -1,0 +1,16 @@
+{
+  "id": "overseer.octoprint",
+  "name": "OctoPrint",
+  "author": "Overseer",
+  "description": "OctoPrint integration for Overseer.",
+  "license": "AGPL-3.0",
+  "githubRepository": "https://github.com/OverseerApp/overseer.octoprint",
+  "version": "1.0.0",
+  "entry": "Overseer.OctoPrint.dll",
+  "entryType": "Overseer.OctoPrint.OctoPrintPlugin",
+  "capabilities": "MachineProvider",
+  "contract": {
+    "min": "2.0.0",
+    "max": "2"
+  }
+}
