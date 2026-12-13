@@ -51,7 +51,7 @@ public class OctoPrintIntegrationTests
   {
     // Setup: OctoPrint should be running and connected to printer, but not printing.
     var machine = CreateMachine();
-    await using var provider = new OctoPrintMachineProvider(() => new HttpClient());
+    await using var provider = new OctoPrintMachineProvider(() => new HttpClient(), NullPluginLogger.Instance);
 
     var status = await GetStatusAsync(provider, machine);
 
@@ -63,7 +63,7 @@ public class OctoPrintIntegrationTests
   {
     // Setup: OctoPrint should be printing a job.
     var machine = CreateMachine();
-    await using var provider = new OctoPrintMachineProvider(() => new HttpClient());
+    await using var provider = new OctoPrintMachineProvider(() => new HttpClient(), NullPluginLogger.Instance);
 
     var status = await GetStatusAsync(provider, machine);
 
@@ -78,7 +78,7 @@ public class OctoPrintIntegrationTests
     // For the purpose of this test, we assume "Offline" means the OctoPrint instance reports disconnect from Printer.
 
     var machine = CreateMachine();
-    await using var provider = new OctoPrintMachineProvider(() => new HttpClient());
+    await using var provider = new OctoPrintMachineProvider(() => new HttpClient(), NullPluginLogger.Instance);
 
     var status = await GetStatusAsync(provider, machine);
     Assert.Equal(MachineState.Offline, status.State);

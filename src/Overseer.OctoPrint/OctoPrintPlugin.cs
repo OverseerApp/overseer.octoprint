@@ -29,7 +29,7 @@ public sealed class OctoPrintPlugin : IOverseerPlugin
   public IReadOnlyList<MachineTypeDescriptor> GetMachineTypes() => MachineTypeDescriptorBuilder.FromAssembly(GetType().Assembly);
 
   public IMachineProvider? CreateProvider(string machineType) =>
-    machineType == "OctoPrint" ? new OctoPrintMachineProvider(() => _context.CreateHttpClient()) : null;
+    machineType == "OctoPrint" ? new OctoPrintMachineProvider(() => _context.CreateHttpClient(), _context.Logs) : null;
 
   public IMachineConfigurationProvider? CreateConfigurationProvider(string machineType) =>
     machineType == "OctoPrint" ? new OctoPrintMachineConfigurationProvider(() => _context.CreateHttpClient()) : null;

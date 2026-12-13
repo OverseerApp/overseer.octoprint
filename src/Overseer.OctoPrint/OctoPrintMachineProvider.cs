@@ -1,17 +1,17 @@
 using System.Diagnostics;
-using log4net;
 using System.Timers;
 using Overseer.OctoPrint.Models;
+using Overseer.Server.Integration;
 using Overseer.Server.Integration.Machines;
 using Timer = System.Timers.Timer;
 
 namespace Overseer.OctoPrint;
 
-public sealed class OctoPrintMachineProvider(Func<HttpClient> httpClientFactory)
+public sealed class OctoPrintMachineProvider(Func<HttpClient> httpClientFactory, IPluginLogger log)
   : OctoPrintApiClient(httpClientFactory),
     IMachineProvider
 {
-  static readonly ILog Log = LogManager.GetLogger(typeof(OctoPrintMachineProvider));
+  readonly IPluginLogger _log = log;
 
   const int MaxExceptionCount = 5;
 
@@ -84,7 +84,7 @@ public sealed class OctoPrintMachineProvider(Func<HttpClient> httpClientFactory)
     }
     catch (Exception ex)
     {
-      Log.Error("OctoPrint poll failed", ex);
+      _log.Error("OctoPrint poll failed", ex);
     }
   }
 
@@ -169,7 +169,7 @@ public sealed class OctoPrintMachineProvider(Func<HttpClient> httpClientFactory)
         if (++_exceptionCount >= MaxExceptionCount)
         {
           _stopwatch.Restart();
-          Log.Error("Max consecutive failure count reached, throttling updates", ex);
+          _log.Error("Max consecutive failure count reached, throttling updates", ex);
         }
 
         await PublishAsync(new MachineStatus { MachineId = Machine.Id });
