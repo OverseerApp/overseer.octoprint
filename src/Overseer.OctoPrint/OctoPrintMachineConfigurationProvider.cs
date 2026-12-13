@@ -21,7 +21,7 @@ public class OctoPrintMachineConfigurationProvider(Func<HttpClient> httpClientFa
 
     updatedMachine.Url = ProcessUri(updatedMachine.Url!, string.Empty).ToString();
 
-    var settings = await Retrieve<Settings>("api/settings");
+    var settings = await Retrieve<Settings>("api/settings", cancellationToken: cancellationToken);
     if (!string.IsNullOrWhiteSpace(settings.WebCam?.StreamUrl))
     {
       updatedMachine.WebcamUrl = ProcessUri(updatedMachine.Url, settings.WebCam.StreamUrl).ToString();
@@ -36,7 +36,7 @@ public class OctoPrintMachineConfigurationProvider(Func<HttpClient> httpClientFa
       }
     }
 
-    var profiles = await Retrieve<PrinterProfiles>("api/printerprofiles");
+    var profiles = await Retrieve<PrinterProfiles>("api/printerprofiles", cancellationToken: cancellationToken);
     foreach (var profileProperty in profiles.Profiles ?? [])
     {
       if (profileProperty.Value == null)

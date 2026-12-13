@@ -1,9 +1,7 @@
 using System.Diagnostics;
-using System.Timers;
 using Overseer.OctoPrint.Models;
 using Overseer.Server.Integration;
 using Overseer.Server.Integration.Machines;
-using Timer = System.Timers.Timer;
 
 namespace Overseer.OctoPrint;
 
@@ -19,11 +17,13 @@ public sealed class OctoPrintMachineProvider(Func<HttpClient> httpClientFactory,
 
   readonly Stopwatch _stopwatch = new();
 
-  readonly SemaphoreSlim _pollSemaphore = new(1, 1);
-
-  Timer? _timer;
+  readonly object _gate = new();
 
   IMachineStatusSink? _sink;
+
+  CancellationTokenSource? _loopCts;
+
+  Task _loopTask = Task.CompletedTask;
 
   int _exceptionCount;
 
@@ -32,156 +32,182 @@ public sealed class OctoPrintMachineProvider(Func<HttpClient> httpClientFactory,
   public string MachineType => "OctoPrint";
 
   public async ValueTask PauseJobAsync(CancellationToken cancellationToken = default) =>
-    await Send("api/job", method: "POST", body: new { command = "pause", action = "pause" });
+    await Send("api/job", method: "POST", body: new { command = "pause", action = "pause" }, cancellationToken: cancellationToken);
 
   public async ValueTask ResumeJobAsync(CancellationToken cancellationToken = default) =>
-    await Send("api/job", method: "POST", body: new { command = "pause", action = "resume" });
+    await Send("api/job", method: "POST", body: new { command = "pause", action = "resume" }, cancellationToken: cancellationToken);
 
   public async ValueTask CancelJobAsync(CancellationToken cancellationToken = default) =>
-    await Send("api/job", method: "POST", body: new { command = "cancel" });
+    await Send("api/job", method: "POST", body: new { command = "cancel" }, cancellationToken: cancellationToken);
 
-  public ValueTask StartAsync(Machine machine, int intervalMs, IMachineStatusSink sink, CancellationToken cancellationToken = default)
+  public async ValueTask StartAsync(
+    Machine machine,
+    int intervalMs,
+    IMachineStatusSink sink,
+    CancellationToken cancellationToken = default
+  )
   {
     ArgumentNullException.ThrowIfNull(machine);
     ArgumentNullException.ThrowIfNull(sink);
 
+    // Drain whatever the previous run left behind before touching state, so a cancelled start can
+    // never leave background work running.
+    await StopAsync(cancellationToken);
+    cancellationToken.ThrowIfCancellationRequested();
+
     Machine = machine as OctoPrintMachine ?? new OctoPrintMachine(machine);
-    _sink = sink;
 
-    StopTimer();
-    _timer = new Timer(intervalMs) { AutoReset = true };
-    _timer.Elapsed += OnTimerElapsed;
-    _timer.Start();
+    var loopCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
 
-    _stopped = false;
-    _ = SafePollAsync();
-
-    return ValueTask.CompletedTask;
+    lock (_gate)
+    {
+      _sink = sink;
+      _loopCts = loopCts;
+      _stopped = false;
+      _loopTask = PollLoopAsync(intervalMs, loopCts.Token);
+    }
   }
 
-  public ValueTask StopAsync(CancellationToken cancellationToken = default)
+  public async ValueTask StopAsync(CancellationToken cancellationToken = default)
   {
-    if (_stopped)
-      return ValueTask.CompletedTask;
+    CancellationTokenSource? loopCts;
+    Task loopTask;
 
-    _stopped = true;
-    StopTimer();
-    _sink = null;
-    return ValueTask.CompletedTask;
-  }
+    lock (_gate)
+    {
+      if (_stopped)
+        return;
 
-  void OnTimerElapsed(object? sender, ElapsedEventArgs e)
-  {
-    // The timer callback is the one place an exception could still reach the host, so contain it.
-    _ = SafePollAsync();
-  }
+      _stopped = true;
+      loopCts = _loopCts;
+      _loopCts = null;
+      loopTask = _loopTask;
+      _loopTask = Task.CompletedTask;
+      _sink = null;
+    }
 
-  async Task SafePollAsync()
-  {
+    // Cancel first so an in-flight request or sink publication abandons, then await the loop so no
+    // publication can outlive shutdown.
+    loopCts?.Cancel();
+
     try
     {
-      await Poll();
+      await loopTask.ConfigureAwait(false);
+    }
+    catch (OperationCanceledException)
+    {
     }
     catch (Exception ex)
     {
-      _log.Error("OctoPrint poll failed", ex);
+      _log.Error("OctoPrint polling loop did not complete cleanly during shutdown", ex);
+    }
+    finally
+    {
+      loopCts?.Dispose();
     }
   }
 
-  void StopTimer()
+  async Task PollLoopAsync(int intervalMs, CancellationToken cancellationToken)
   {
-    if (_timer is null)
-      return;
+    using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(Math.Max(1, intervalMs)));
 
-    _timer.Elapsed -= OnTimerElapsed;
-    _timer.Dispose();
-    _timer = null;
+    // Poll immediately so the host gets a status without waiting a full interval, then keep polling
+    // so an idle machine is not marked offline.
+    do
+    {
+      try
+      {
+        await Poll(cancellationToken);
+      }
+      catch (OperationCanceledException)
+      {
+        throw;
+      }
+      catch (Exception ex)
+      {
+        _log.Error("OctoPrint poll failed", ex);
+      }
+    } while (await timer.WaitForNextTickAsync(cancellationToken));
   }
 
-  async Task Poll()
+  async Task Poll(CancellationToken cancellationToken)
   {
     if (Machine is null)
       return;
 
-    if (!await _pollSemaphore.WaitAsync(0))
+    if (_stopwatch.IsRunning && _stopwatch.Elapsed.TotalMinutes < ExceptionTimeout)
+    {
+      await PublishAsync(new MachineStatus { MachineId = Machine.Id }, cancellationToken);
       return;
+    }
 
     try
     {
-      if (_stopwatch.IsRunning && _stopwatch.Elapsed.TotalMinutes < ExceptionTimeout)
-      {
-        await PublishAsync(new MachineStatus { MachineId = Machine.Id });
-        return;
-      }
-
-      try
-      {
-        var printerStatus = await Retrieve<Status>("api/printer");
-        var status = new MachineStatus { MachineId = Machine.Id };
-        Machine
-          .Tools.Where(t => t.ToolType == MachineToolType.Heater)
-          .ToList()
-          .ForEach(t =>
+      var printerStatus = await Retrieve<Status>("api/printer", cancellationToken: cancellationToken);
+      var status = new MachineStatus { MachineId = Machine.Id };
+      Machine
+        .Tools.Where(t => t.ToolType == MachineToolType.Heater)
+        .ToList()
+        .ForEach(t =>
+        {
+          var key = t.Index == -1 ? "bed" : $"tool{t.Index}";
+          if (printerStatus.Temperature?.TryGetValue(key, out var temp) == true)
           {
-            var key = t.Index == -1 ? "bed" : $"tool{t.Index}";
-            if (printerStatus.Temperature?.TryGetValue(key, out var temp) == true)
-            {
-              status.Temperatures.Add(
-                t.Index,
-                new()
-                {
-                  HeaterIndex = t.Index,
-                  Actual = temp.Actual ?? 0,
-                  Target = temp.Target ?? 0,
-                }
-              );
-            }
-          });
+            status.Temperatures.Add(
+              t.Index,
+              new()
+              {
+                HeaterIndex = t.Index,
+                Actual = temp.Actual ?? 0,
+                Target = temp.Target ?? 0,
+              }
+            );
+          }
+        });
 
+      status = status with
+      {
+        State = printerStatus.State?.Flags switch
+        {
+          { Paused: true } or { Pausing: true } => MachineState.Paused,
+          { Printing: true } or { Resuming: true } => MachineState.Operational,
+          _ => MachineState.Idle,
+        }
+      };
+
+      if (status.State == MachineState.Operational || status.State == MachineState.Paused)
+      {
+        var jobStatus = await Retrieve<Job>("api/job", cancellationToken: cancellationToken);
         status = status with
         {
-          State = printerStatus.State?.Flags switch
-          {
-            { Paused: true } or { Pausing: true } => MachineState.Paused,
-            { Printing: true } or { Resuming: true } => MachineState.Operational,
-            _ => MachineState.Idle,
-          }
+          ElapsedJobTime = jobStatus.Progress?.PrintTime ?? 0,
+          EstimatedTimeRemaining = jobStatus.Progress?.PrintTimeLeft ?? 0,
+          Progress = Math.Round(jobStatus.Progress?.Completion ?? 0, 1),
         };
-
-        if (status.State == MachineState.Operational || status.State == MachineState.Paused)
-        {
-          var jobStatus = await Retrieve<Job>("api/job");
-          status = status with
-          {
-            ElapsedJobTime = jobStatus.Progress?.PrintTime ?? 0,
-            EstimatedTimeRemaining = jobStatus.Progress?.PrintTimeLeft ?? 0,
-            Progress = Math.Round(jobStatus.Progress?.Completion ?? 0, 1),
-          };
-        }
-
-        _exceptionCount = 0;
-        _stopwatch.Stop();
-
-        await PublishAsync(status);
       }
-      catch (Exception ex)
-      {
-        if (++_exceptionCount >= MaxExceptionCount)
-        {
-          _stopwatch.Restart();
-          _log.Error("Max consecutive failure count reached, throttling updates", ex);
-        }
 
-        await PublishAsync(new MachineStatus { MachineId = Machine.Id });
-      }
+      _exceptionCount = 0;
+      _stopwatch.Stop();
+
+      await PublishAsync(status, cancellationToken);
     }
-    finally
+    catch (OperationCanceledException)
     {
-      _pollSemaphore.Release();
+      throw;
+    }
+    catch (Exception ex)
+    {
+      if (++_exceptionCount >= MaxExceptionCount)
+      {
+        _stopwatch.Restart();
+        _log.Error("Max consecutive failure count reached, throttling updates", ex);
+      }
+
+      await PublishAsync(new MachineStatus { MachineId = Machine.Id }, cancellationToken);
     }
   }
 
-  async Task PublishAsync(MachineStatus status)
+  async Task PublishAsync(MachineStatus status, CancellationToken cancellationToken)
   {
     var sink = _sink;
     if (sink is null)
@@ -189,9 +215,9 @@ public sealed class OctoPrintMachineProvider(Func<HttpClient> httpClientFactory,
 
     try
     {
-      await sink.PublishAsync(status);
+      await sink.PublishAsync(status, cancellationToken);
     }
-    catch
+    catch when (!cancellationToken.IsCancellationRequested)
     {
       // A failed publish must not break polling; the next tick re-emits.
     }
@@ -199,8 +225,6 @@ public sealed class OctoPrintMachineProvider(Func<HttpClient> httpClientFactory,
 
   public override void Dispose()
   {
-    StopTimer();
-    _pollSemaphore.Dispose();
     base.Dispose();
   }
 
