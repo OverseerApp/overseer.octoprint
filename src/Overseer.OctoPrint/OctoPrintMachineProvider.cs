@@ -25,6 +25,10 @@ public sealed class OctoPrintMachineProvider(Func<HttpClient> httpClientFactory,
 
   Task _loopTask = Task.CompletedTask;
 
+  // Shared shutdown task so a second StopAsync/DisposeAsync waits for the first drain instead of
+  // returning early while the polling loop is still publishing.
+  Task? _shutdownTask;
+
   int _exceptionCount;
 
   bool _stopped = true;
@@ -70,28 +74,43 @@ public sealed class OctoPrintMachineProvider(Func<HttpClient> httpClientFactory,
 
   public async ValueTask StopAsync(CancellationToken cancellationToken = default)
   {
-    CancellationTokenSource? loopCts;
-    Task loopTask;
+    Task shutdownTask;
 
     lock (_gate)
     {
-      if (_stopped)
-        return;
+      // A concurrent caller must observe the first shutdown to completion, not return while the loop
+      // is still draining and let a restart swap the sink out from under it.
+      if (_shutdownTask is { } pending)
+      {
+        shutdownTask = pending;
+      }
+      else
+      {
+        if (_stopped)
+          return;
 
-      _stopped = true;
-      loopCts = _loopCts;
-      _loopCts = null;
-      loopTask = _loopTask;
-      _loopTask = Task.CompletedTask;
-      _sink = null;
+        _stopped = true;
+        shutdownTask = ShutdownAsync(_loopCts, _loopTask);
+        _loopCts = null;
+        _loopTask = Task.CompletedTask;
+        _sink = null;
+        _shutdownTask = shutdownTask;
+      }
     }
 
-    // Cancel first so an in-flight request or sink publication abandons, then await the loop so no
-    // publication can outlive shutdown.
-    loopCts?.Cancel();
+    // The drain itself is not cancellable; cancellation only abandons the wait, and StartAsync awaits
+    // the same task so a restart cannot install a new sink before the old loop has finished.
+    await shutdownTask.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+    cancellationToken.ThrowIfCancellationRequested();
+  }
 
+  async Task ShutdownAsync(CancellationTokenSource? loopCts, Task loopTask)
+  {
     try
     {
+      // Cancel first so an in-flight request or sink publication abandons, then await the loop so no
+      // publication can outlive shutdown.
+      loopCts?.Cancel();
       await loopTask.ConfigureAwait(false);
     }
     catch (OperationCanceledException)
@@ -104,6 +123,10 @@ public sealed class OctoPrintMachineProvider(Func<HttpClient> httpClientFactory,
     finally
     {
       loopCts?.Dispose();
+      lock (_gate)
+      {
+        _shutdownTask = null;
+      }
     }
   }
 
@@ -191,20 +214,32 @@ public sealed class OctoPrintMachineProvider(Func<HttpClient> httpClientFactory,
 
       await PublishAsync(status, cancellationToken);
     }
+    // An HttpClient timeout also surfaces as OperationCanceledException even though the polling token
+    // is untouched. Treat that as an ordinary poll failure so updates can recover, instead of ending
+    // the loop permanently after a single slow request.
+    catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+    {
+      await ReportPollFailureAsync(new TimeoutException("OctoPrint request timed out"), cancellationToken);
+    }
     catch (OperationCanceledException)
     {
       throw;
     }
     catch (Exception ex)
     {
-      if (++_exceptionCount >= MaxExceptionCount)
-      {
-        _stopwatch.Restart();
-        _log.Error("Max consecutive failure count reached, throttling updates", ex);
-      }
-
-      await PublishAsync(new MachineStatus { MachineId = Machine.Id }, cancellationToken);
+      await ReportPollFailureAsync(ex, cancellationToken);
     }
+  }
+
+  async Task ReportPollFailureAsync(Exception ex, CancellationToken cancellationToken)
+  {
+    if (++_exceptionCount >= MaxExceptionCount)
+    {
+      _stopwatch.Restart();
+      _log.Error("Max consecutive failure count reached, throttling updates", ex);
+    }
+
+    await PublishAsync(new MachineStatus { MachineId = Machine!.Id }, cancellationToken);
   }
 
   async Task PublishAsync(MachineStatus status, CancellationToken cancellationToken)
