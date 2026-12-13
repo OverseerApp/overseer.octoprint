@@ -12,7 +12,7 @@ namespace Overseer.OctoPrint;
 /// </summary>
 public abstract class OctoPrintApiClient : IDisposable
 {
-  readonly IHttpClientFactory _httpClientFactory;
+  readonly Func<HttpClient> _httpClientFactory;
 
   HttpClient? _manualHttpClient;
 
@@ -22,7 +22,7 @@ public abstract class OctoPrintApiClient : IDisposable
 
   protected OctoPrintMachine? Machine { get; set; }
 
-  protected OctoPrintApiClient(IHttpClientFactory httpClientFactory)
+  protected OctoPrintApiClient(Func<HttpClient> httpClientFactory)
   {
     _httpClientFactory = httpClientFactory;
   }
@@ -35,14 +35,15 @@ public abstract class OctoPrintApiClient : IDisposable
     string method = "GET",
     object? body = null,
     Dictionary<string, string>? query = null,
-    Dictionary<string, string>? headers = null
+    Dictionary<string, string>? headers = null,
+    CancellationToken cancellationToken = default
   )
   {
-    using var response = await ExecuteRequestAsync(resource, method, body, query, headers);
+    using var response = await ExecuteRequestAsync(resource, method, body, query, headers, cancellationToken);
 
     if (!response.IsSuccessStatusCode)
     {
-      var content = await response.Content.ReadAsStringAsync();
+      var content = await response.Content.ReadAsStringAsync(cancellationToken);
       throw new HttpRequestException($"Request failed with status code {(int)response.StatusCode}. Content: {content}");
     }
   }
@@ -55,14 +56,15 @@ public abstract class OctoPrintApiClient : IDisposable
     string method = "GET",
     object? body = null,
     Dictionary<string, string>? query = null,
-    Dictionary<string, string>? headers = null
+    Dictionary<string, string>? headers = null,
+    CancellationToken cancellationToken = default
   )
   {
-    using var response = await ExecuteRequestAsync(resource, method, body, query, headers);
+    using var response = await ExecuteRequestAsync(resource, method, body, query, headers, cancellationToken);
 
     if (!response.IsSuccessStatusCode)
     {
-      var content = await response.Content.ReadAsStringAsync();
+      var content = await response.Content.ReadAsStringAsync(cancellationToken);
       throw new HttpRequestException($"Request failed with status code {(int)response.StatusCode}. Content: {content}");
     }
 
@@ -79,7 +81,9 @@ public abstract class OctoPrintApiClient : IDisposable
       throw new InvalidOperationException($"Unexpected content type: {contentType}. Expected JSON response.");
     }
 
-    return (await response.Content.ReadFromJsonAsync<T>(new JsonSerializerOptions { PropertyNameCaseInsensitive = true }))!;
+    return (
+      await response.Content.ReadFromJsonAsync<T>(new JsonSerializerOptions { PropertyNameCaseInsensitive = true }, cancellationToken)
+    )!;
   }
 
   /// <summary>
@@ -90,7 +94,8 @@ public abstract class OctoPrintApiClient : IDisposable
     string method,
     object? body,
     Dictionary<string, string>? query,
-    Dictionary<string, string>? headers
+    Dictionary<string, string>? headers,
+    CancellationToken cancellationToken
   )
   {
     if (Machine == null)
@@ -117,7 +122,7 @@ public abstract class OctoPrintApiClient : IDisposable
       request.Headers.TryAddWithoutValidation(header.Key, header.Value);
     }
 
-    return await client.SendAsync(request);
+    return await client.SendAsync(request, cancellationToken);
   }
 
   /// <summary>
@@ -188,7 +193,7 @@ public abstract class OctoPrintApiClient : IDisposable
       _lastClientCertificateThumbprint = null;
     }
 
-    return _httpClientFactory.CreateClient();
+    return _httpClientFactory();
   }
 
   /// <summary>

@@ -4,11 +4,13 @@ using Overseer.Server.Integration.Machines;
 
 namespace Overseer.OctoPrint;
 
-public class OctoPrintMachineConfigurationProvider(IHttpClientFactory httpClientFactory)
+public class OctoPrintMachineConfigurationProvider(Func<HttpClient> httpClientFactory)
   : OctoPrintApiClient(httpClientFactory),
-    IMachineConfigurationProvider<OctoPrintMachine>
+    IMachineConfigurationProvider
 {
-  public async Task<OctoPrintMachine> Configure(Machine machine)
+  public string MachineType => "OctoPrint";
+
+  public async Task<Machine> ConfigureAsync(Machine machine, CancellationToken cancellationToken = default)
   {
     // Create a new OctoPrintMachine instance and copy properties from the base Machine
     // Depending if this is a creation or an update, the type may or may not be an OctoPrintMachine, so just recreate it.
@@ -19,7 +21,7 @@ public class OctoPrintMachineConfigurationProvider(IHttpClientFactory httpClient
 
     updatedMachine.Url = ProcessUri(updatedMachine.Url!, string.Empty).ToString();
 
-    var settings = await Retrieve<Settings>("api/settings");
+    var settings = await Retrieve<Settings>("api/settings", cancellationToken: cancellationToken);
     if (!string.IsNullOrWhiteSpace(settings.WebCam?.StreamUrl))
     {
       updatedMachine.WebcamUrl = ProcessUri(updatedMachine.Url, settings.WebCam.StreamUrl).ToString();
@@ -34,7 +36,7 @@ public class OctoPrintMachineConfigurationProvider(IHttpClientFactory httpClient
       }
     }
 
-    var profiles = await Retrieve<PrinterProfiles>("api/printerprofiles");
+    var profiles = await Retrieve<PrinterProfiles>("api/printerprofiles", cancellationToken: cancellationToken);
     foreach (var profileProperty in profiles.Profiles ?? [])
     {
       if (profileProperty.Value == null)
