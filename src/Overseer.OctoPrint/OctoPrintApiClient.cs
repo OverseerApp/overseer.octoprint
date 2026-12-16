@@ -3,6 +3,7 @@ using System.Net.Http.Json;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
+using Overseer.Server.Integration.Common;
 
 namespace Overseer.OctoPrint;
 
@@ -12,9 +13,10 @@ namespace Overseer.OctoPrint;
 /// </summary>
 public abstract class OctoPrintApiClient : IDisposable
 {
-  readonly Func<HttpClient> _httpClientFactory;
+  readonly Func<string?, HttpClient> _namedHttpClientFactory;
+  readonly bool _supportsNamedClientCerts;
 
-  HttpClient? _manualHttpClient;
+  HttpClient? _activeHttpClient;
 
   string? _lastClientCertificateThumbprint;
 
@@ -24,7 +26,14 @@ public abstract class OctoPrintApiClient : IDisposable
 
   protected OctoPrintApiClient(Func<HttpClient> httpClientFactory)
   {
-    _httpClientFactory = httpClientFactory;
+    _namedHttpClientFactory = _ => httpClientFactory();
+    _supportsNamedClientCerts = false;
+  }
+
+  protected OctoPrintApiClient(Func<string?, HttpClient> httpClientFactory)
+  {
+    _namedHttpClientFactory = httpClientFactory;
+    _supportsNamedClientCerts = true;
   }
 
   /// <summary>
@@ -43,6 +52,9 @@ public abstract class OctoPrintApiClient : IDisposable
 
     if (!response.IsSuccessStatusCode)
     {
+      if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+        throw new OverseerException("octoprint_invalid_key");
+
       var content = await response.Content.ReadAsStringAsync(cancellationToken);
       throw new HttpRequestException($"Request failed with status code {(int)response.StatusCode}. Content: {content}");
     }
@@ -64,6 +76,9 @@ public abstract class OctoPrintApiClient : IDisposable
 
     if (!response.IsSuccessStatusCode)
     {
+      if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+        throw new OverseerException("octoprint_invalid_key");
+
       var content = await response.Content.ReadAsStringAsync(cancellationToken);
       throw new HttpRequestException($"Request failed with status code {(int)response.StatusCode}. Content: {content}");
     }
@@ -163,17 +178,23 @@ public abstract class OctoPrintApiClient : IDisposable
   /// </summary>
   HttpClient GetHttpClient()
   {
-    var currentThumbprint = Machine?.ClientCertificate;
+    var currentThumbprint = string.IsNullOrWhiteSpace(Machine?.ClientCertificate) ? null : Machine.ClientCertificate.Trim();
 
-    if (!string.IsNullOrWhiteSpace(currentThumbprint))
+    if (_activeHttpClient != null && currentThumbprint == _lastClientCertificateThumbprint)
     {
-      if (_manualHttpClient != null && currentThumbprint == _lastClientCertificateThumbprint)
-      {
-        return _manualHttpClient;
-      }
+      return _activeHttpClient;
+    }
 
-      _manualHttpClient?.Dispose();
-      _lastClientCertificateThumbprint = currentThumbprint;
+    _activeHttpClient?.Dispose();
+    _lastClientCertificateThumbprint = currentThumbprint;
+
+    if (currentThumbprint != null)
+    {
+      if (_supportsNamedClientCerts)
+      {
+        _activeHttpClient = _namedHttpClientFactory($"client-cert:{currentThumbprint}");
+        return _activeHttpClient;
+      }
 
       var handler = new HttpClientHandler();
       var certs = GetClientCertificate(currentThumbprint);
@@ -182,18 +203,12 @@ public abstract class OctoPrintApiClient : IDisposable
         handler.ClientCertificates.AddRange(certs);
       }
 
-      _manualHttpClient = new HttpClient(handler);
-      return _manualHttpClient;
+      _activeHttpClient = new HttpClient(handler);
+      return _activeHttpClient;
     }
 
-    if (_manualHttpClient != null)
-    {
-      _manualHttpClient.Dispose();
-      _manualHttpClient = null;
-      _lastClientCertificateThumbprint = null;
-    }
-
-    return _httpClientFactory();
+    _activeHttpClient = _namedHttpClientFactory(null);
+    return _activeHttpClient;
   }
 
   /// <summary>
@@ -221,6 +236,7 @@ public abstract class OctoPrintApiClient : IDisposable
 
   public virtual void Dispose()
   {
-    _manualHttpClient?.Dispose();
+    _activeHttpClient?.Dispose();
+    _activeHttpClient = null;
   }
 }

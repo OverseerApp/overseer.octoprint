@@ -1,13 +1,18 @@
 using System.Net;
 using Overseer.OctoPrint.Models;
+using Overseer.Server.Integration.Common;
 using Overseer.Server.Integration.Machines;
 
 namespace Overseer.OctoPrint;
 
-public class OctoPrintMachineConfigurationProvider(Func<HttpClient> httpClientFactory)
-  : OctoPrintApiClient(httpClientFactory),
-    IMachineConfigurationProvider
+public class OctoPrintMachineConfigurationProvider : OctoPrintApiClient, IMachineConfigurationProvider
 {
+  public OctoPrintMachineConfigurationProvider(Func<HttpClient> httpClientFactory)
+    : base(httpClientFactory) { }
+
+  public OctoPrintMachineConfigurationProvider(Func<string?, HttpClient> httpClientFactory)
+    : base(httpClientFactory) { }
+
   public string MachineType => "OctoPrint";
 
   public async Task<Machine> ConfigureAsync(Machine machine, CancellationToken cancellationToken = default)
@@ -15,6 +20,16 @@ public class OctoPrintMachineConfigurationProvider(Func<HttpClient> httpClientFa
     // Create a new OctoPrintMachine instance and copy properties from the base Machine
     // Depending if this is a creation or an update, the type may or may not be an OctoPrintMachine, so just recreate it.
     var updatedMachine = new OctoPrintMachine(machine);
+
+    if (
+      string.IsNullOrWhiteSpace(updatedMachine.Url)
+      || !Uri.TryCreate(updatedMachine.Url, UriKind.Absolute, out var parsedUrl)
+      || (parsedUrl.Scheme != Uri.UriSchemeHttp && parsedUrl.Scheme != Uri.UriSchemeHttps)
+      || string.IsNullOrWhiteSpace(updatedMachine.ApiKey)
+    )
+    {
+      throw new OverseerException("invalid_request");
+    }
 
     // Update Machine reference for API calls
     Machine = updatedMachine;
