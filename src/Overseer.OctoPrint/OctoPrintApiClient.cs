@@ -201,29 +201,41 @@ public abstract class OctoPrintApiClient : IDisposable
   {
     var currentThumbprint = string.IsNullOrWhiteSpace(Machine?.ClientCertificate) ? null : Machine.ClientCertificate.Trim();
 
-    lock (_clientLock)
+    HttpClient? retired = null;
+    try
     {
-      if (_activeHttpClient != null && currentThumbprint == _lastClientCertificateThumbprint)
+      lock (_clientLock)
       {
+        if (_activeHttpClient != null && currentThumbprint == _lastClientCertificateThumbprint)
+        {
+          _clientLeases++;
+          return _activeHttpClient;
+        }
+
+        // Retire rather than dispose: another request may already hold this client and be mid-send.
+        // With no leases held, nothing can be, so it is freed as soon as the lock is released.
+        retired = TakeRetirementLocked(_activeHttpClient);
+        _activeHttpClient = null;
+
+        // Cleared before the replacement is built. If creation throws, the cache must not keep claiming
+        // the new certificate is already in use, or every retry would be handed the retired client and
+        // polling could never recover after a transient factory failure.
+        _lastClientCertificateThumbprint = null;
+
+        // Assigned only after creation succeeds, so a failure leaves the cache empty and retryable.
+        var replacement = CreateHttpClient(currentThumbprint);
+        _activeHttpClient = replacement;
+        _lastClientCertificateThumbprint = currentThumbprint;
         _clientLeases++;
-        return _activeHttpClient;
+        return replacement;
       }
-
-      // Retire rather than dispose: another request may already hold this client and be mid-send.
-      RetireLocked(_activeHttpClient);
-      _activeHttpClient = null;
-
-      // Cleared before the replacement is built. If creation throws, the cache must not keep claiming
-      // the new certificate is already in use, or every retry would be handed the retired client and
-      // polling could never recover after a transient factory failure.
-      _lastClientCertificateThumbprint = null;
-
-      // Assigned only after creation succeeds, so a failure leaves the cache empty and retryable.
-      var replacement = CreateHttpClient(currentThumbprint);
-      _activeHttpClient = replacement;
-      _lastClientCertificateThumbprint = currentThumbprint;
-      _clientLeases++;
-      return replacement;
+    }
+    finally
+    {
+      // Disposed after the lock is released, as ReleaseHttpClient does, so a slow Dispose cannot block
+      // every other request. Runs even when building the replacement threw, because the retired client
+      // is already out of the cache and nothing else would ever free it.
+      retired?.Dispose();
     }
   }
 
@@ -280,13 +292,26 @@ public abstract class OctoPrintApiClient : IDisposable
   }
 
   /// <summary>
-  /// Moves a client out of the cache so it is disposed once every in-flight request completes.
-  /// Caller holds <see cref="_clientLock"/>.
+  /// Decides what to do with a client leaving the cache. Caller holds <see cref="_clientLock"/>.
   /// </summary>
-  void RetireLocked(HttpClient? client)
+  /// <returns>
+  /// The client if it must be disposed by the caller, otherwise <see langword="null"/> when it was
+  /// queued for <see cref="ReleaseHttpClient"/> to free later.
+  /// </returns>
+  HttpClient? TakeRetirementLocked(HttpClient? client)
   {
-    if (client is not null)
-      _retiredHttpClients.Add(client);
+    if (client is null)
+      return null;
+
+    // With no leases outstanding, no request can still be mid-send, so the client is dead weight now.
+    // Queueing it instead would strand it: the drain only runs from ReleaseHttpClient, and a caller that
+    // retires a client and then fails to build a replacement never reaches a send, so nothing would ever
+    // call ReleaseHttpClient to free it.
+    if (_clientLeases == 0)
+      return client;
+
+    _retiredHttpClients.Add(client);
+    return null;
   }
 
   /// <summary>
