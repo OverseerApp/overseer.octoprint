@@ -37,10 +37,10 @@ public sealed class OctoPrintPlugin : IOverseerPlugin
   public IReadOnlyList<MachineTypeDescriptor> GetMachineTypes() => MachineTypeDescriptorBuilder.FromAssembly(GetType().Assembly);
 
   public IMachineProvider? CreateProvider(string machineType) =>
-    machineType == "OctoPrint" ? new OctoPrintMachineProvider(() => _context.CreateHttpClient(), _context.Logs) : null;
+    machineType == "OctoPrint" ? new OctoPrintMachineProvider(name => _context.CreateHttpClient(name), _context.Logs) : null;
 
   public IMachineConfigurationProvider? CreateConfigurationProvider(string machineType) =>
-    machineType == "OctoPrint" ? new OctoPrintMachineConfigurationProvider(() => _context.CreateHttpClient()) : null;
+    machineType == "OctoPrint" ? new OctoPrintMachineConfigurationProvider(name => _context.CreateHttpClient(name)) : null;
 
   public async ValueTask DisposeAsync() => await ValueTask.CompletedTask;
 }
