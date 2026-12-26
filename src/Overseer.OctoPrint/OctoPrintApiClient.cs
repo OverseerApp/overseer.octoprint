@@ -3,6 +3,7 @@ using System.Net.Http.Json;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
+using Overseer.Server.Integration.Common;
 
 namespace Overseer.OctoPrint;
 
@@ -12,9 +13,20 @@ namespace Overseer.OctoPrint;
 /// </summary>
 public abstract class OctoPrintApiClient : IDisposable
 {
-  readonly Func<HttpClient> _httpClientFactory;
+  readonly Func<string?, HttpClient> _namedHttpClientFactory;
+  readonly bool _supportsNamedClientCerts;
 
-  HttpClient? _manualHttpClient;
+  // Guards the client cache. Polling and job commands reach this concurrently, so the cache check, the
+  // creation of a replacement, and the retirement of the previous client must be one atomic step:
+  // otherwise two callers can both miss the cache and each dispose the client the other just took.
+  readonly Lock _clientLock = new();
+
+  HttpClient? _activeHttpClient;
+
+  // Requests currently using a client. A retired client cannot be disposed until this drains, or an
+  // in-flight request would be cancelled mid-flight.
+  int _clientLeases;
+  readonly List<HttpClient> _retiredHttpClients = [];
 
   string? _lastClientCertificateThumbprint;
 
@@ -24,7 +36,14 @@ public abstract class OctoPrintApiClient : IDisposable
 
   protected OctoPrintApiClient(Func<HttpClient> httpClientFactory)
   {
-    _httpClientFactory = httpClientFactory;
+    _namedHttpClientFactory = _ => httpClientFactory();
+    _supportsNamedClientCerts = false;
+  }
+
+  protected OctoPrintApiClient(Func<string?, HttpClient> httpClientFactory)
+  {
+    _namedHttpClientFactory = httpClientFactory;
+    _supportsNamedClientCerts = true;
   }
 
   /// <summary>
@@ -43,6 +62,9 @@ public abstract class OctoPrintApiClient : IDisposable
 
     if (!response.IsSuccessStatusCode)
     {
+      if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+        throw new OverseerException("octoprint_invalid_key");
+
       var content = await response.Content.ReadAsStringAsync(cancellationToken);
       throw new HttpRequestException($"Request failed with status code {(int)response.StatusCode}. Content: {content}");
     }
@@ -64,6 +86,9 @@ public abstract class OctoPrintApiClient : IDisposable
 
     if (!response.IsSuccessStatusCode)
     {
+      if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+        throw new OverseerException("octoprint_invalid_key");
+
       var content = await response.Content.ReadAsStringAsync(cancellationToken);
       throw new HttpRequestException($"Request failed with status code {(int)response.StatusCode}. Content: {content}");
     }
@@ -106,7 +131,6 @@ public abstract class OctoPrintApiClient : IDisposable
     headers ??= [];
     headers.TryAdd("X-Api-Key", Machine.ApiKey!);
 
-    var client = GetHttpClient();
     var uri = BuildUri(resource, query);
 
     var httpMethod = new HttpMethod(method);
@@ -122,7 +146,18 @@ public abstract class OctoPrintApiClient : IDisposable
       request.Headers.TryAddWithoutValidation(header.Key, header.Value);
     }
 
-    return await client.SendAsync(request, cancellationToken);
+    // Lease the client for the duration of the send. SendAsync buffers the response content by default,
+    // so once it completes the response no longer needs the client and the lease can be handed back even
+    // if a certificate change has since retired that client.
+    var client = AcquireHttpClient();
+    try
+    {
+      return await client.SendAsync(request, cancellationToken);
+    }
+    finally
+    {
+      ReleaseHttpClient();
+    }
   }
 
   /// <summary>
@@ -159,41 +194,124 @@ public abstract class OctoPrintApiClient : IDisposable
   }
 
   /// <summary>
-  /// Gets an HttpClient configured with the appropriate certificate if necessary.
+  /// Gets an HttpClient configured with the appropriate certificate, and marks it in use for the
+  /// duration of one request. Callers must pair this with <see cref="ReleaseHttpClient"/>.
   /// </summary>
-  HttpClient GetHttpClient()
+  HttpClient AcquireHttpClient()
   {
-    var currentThumbprint = Machine?.ClientCertificate;
+    var currentThumbprint = string.IsNullOrWhiteSpace(Machine?.ClientCertificate) ? null : Machine.ClientCertificate.Trim();
 
-    if (!string.IsNullOrWhiteSpace(currentThumbprint))
+    HttpClient? retired = null;
+    try
     {
-      if (_manualHttpClient != null && currentThumbprint == _lastClientCertificateThumbprint)
+      lock (_clientLock)
       {
-        return _manualHttpClient;
-      }
+        if (_activeHttpClient != null && currentThumbprint == _lastClientCertificateThumbprint)
+        {
+          _clientLeases++;
+          return _activeHttpClient;
+        }
 
-      _manualHttpClient?.Dispose();
-      _lastClientCertificateThumbprint = currentThumbprint;
+        // Retire rather than dispose: another request may already hold this client and be mid-send.
+        // With no leases held, nothing can be, so it is freed as soon as the lock is released.
+        retired = TakeRetirementLocked(_activeHttpClient);
+        _activeHttpClient = null;
+
+        // Cleared before the replacement is built. If creation throws, the cache must not keep claiming
+        // the new certificate is already in use, or every retry would be handed the retired client and
+        // polling could never recover after a transient factory failure.
+        _lastClientCertificateThumbprint = null;
+
+        // Assigned only after creation succeeds, so a failure leaves the cache empty and retryable.
+        var replacement = CreateHttpClient(currentThumbprint);
+        _activeHttpClient = replacement;
+        _lastClientCertificateThumbprint = currentThumbprint;
+        _clientLeases++;
+        return replacement;
+      }
+    }
+    finally
+    {
+      // Disposed after the lock is released, as ReleaseHttpClient does, so a slow Dispose cannot block
+      // every other request. Runs even when building the replacement threw, because the retired client
+      // is already out of the cache and nothing else would ever free it.
+      retired?.Dispose();
+    }
+  }
+
+  /// <summary>
+  /// Returns a lease obtained from <see cref="AcquireHttpClient"/> and disposes any client that was
+  /// waiting for the last request to finish.
+  /// </summary>
+  void ReleaseHttpClient()
+  {
+    HttpClient[] readyToDispose;
+    lock (_clientLock)
+    {
+      if (_clientLeases > 0)
+        _clientLeases--;
+
+      // Only safe once nothing is in flight; otherwise a retired client could be disposed under an
+      // active request.
+      if (_clientLeases > 0 || _retiredHttpClients.Count == 0)
+        return;
+
+      readyToDispose = [.. _retiredHttpClients];
+      _retiredHttpClients.Clear();
+    }
+
+    foreach (var client in readyToDispose)
+    {
+      // HttpClient.Dispose does not throw for a client with completed requests; nothing is actionable
+      // here during a cache rotation anyway.
+      client.Dispose();
+    }
+  }
+
+  /// <summary>
+  /// Creates a client for the given certificate thumbprint. Called while <see cref="_clientLock"/> is
+  /// held, so it must not perform any I/O beyond the certificate lookup.
+  /// </summary>
+  HttpClient CreateHttpClient(string? currentThumbprint)
+  {
+    if (currentThumbprint != null)
+    {
+      if (_supportsNamedClientCerts)
+        return _namedHttpClientFactory($"client-cert:{currentThumbprint}");
 
       var handler = new HttpClientHandler();
       var certs = GetClientCertificate(currentThumbprint);
       if (certs?.Count > 0)
-      {
         handler.ClientCertificates.AddRange(certs);
-      }
 
-      _manualHttpClient = new HttpClient(handler);
-      return _manualHttpClient;
+      // HttpClient takes ownership of the handler, so it must not be disposed here.
+      return new HttpClient(handler);
     }
 
-    if (_manualHttpClient != null)
-    {
-      _manualHttpClient.Dispose();
-      _manualHttpClient = null;
-      _lastClientCertificateThumbprint = null;
-    }
+    return _namedHttpClientFactory(null);
+  }
 
-    return _httpClientFactory();
+  /// <summary>
+  /// Decides what to do with a client leaving the cache. Caller holds <see cref="_clientLock"/>.
+  /// </summary>
+  /// <returns>
+  /// The client if it must be disposed by the caller, otherwise <see langword="null"/> when it was
+  /// queued for <see cref="ReleaseHttpClient"/> to free later.
+  /// </returns>
+  HttpClient? TakeRetirementLocked(HttpClient? client)
+  {
+    if (client is null)
+      return null;
+
+    // With no leases outstanding, no request can still be mid-send, so the client is dead weight now.
+    // Queueing it instead would strand it: the drain only runs from ReleaseHttpClient, and a caller that
+    // retires a client and then fails to build a replacement never reaches a send, so nothing would ever
+    // call ReleaseHttpClient to free it.
+    if (_clientLeases == 0)
+      return client;
+
+    _retiredHttpClients.Add(client);
+    return null;
   }
 
   /// <summary>
@@ -221,6 +339,24 @@ public abstract class OctoPrintApiClient : IDisposable
 
   public virtual void Dispose()
   {
-    _manualHttpClient?.Dispose();
+    List<HttpClient> toDispose;
+    lock (_clientLock)
+    {
+      toDispose = [.. _retiredHttpClients];
+      _retiredHttpClients.Clear();
+
+      if (_activeHttpClient is not null)
+      {
+        toDispose.Add(_activeHttpClient);
+        _activeHttpClient = null;
+      }
+
+      _lastClientCertificateThumbprint = null;
+    }
+
+    foreach (var client in toDispose)
+    {
+      client.Dispose();
+    }
   }
 }

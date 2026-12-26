@@ -5,11 +5,15 @@ using Overseer.Server.Integration.Machines;
 
 namespace Overseer.OctoPrint;
 
-public sealed class OctoPrintMachineProvider(Func<HttpClient> httpClientFactory, IPluginLogger log)
-  : OctoPrintApiClient(httpClientFactory),
-    IMachineProvider
+public sealed class OctoPrintMachineProvider : OctoPrintApiClient, IMachineProvider
 {
-  readonly IPluginLogger _log = log;
+  readonly IPluginLogger _log;
+
+  public OctoPrintMachineProvider(Func<HttpClient> httpClientFactory, IPluginLogger log)
+    : base(httpClientFactory) => _log = log;
+
+  public OctoPrintMachineProvider(Func<string?, HttpClient> httpClientFactory, IPluginLogger log)
+    : base(httpClientFactory) => _log = log;
 
   const int MaxExceptionCount = 5;
 
